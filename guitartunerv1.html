@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Web Audio Guitar Tuner + Reference Tone [clyde.cooks] </title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; padding: 18px; max-width: 720px; margin: 0 auto; }
+    h1 { font-size: 1.4rem; margin: 0 0 10px; }
+    .note { opacity: 0.8; line-height: 1.3; }
+    .btnrow { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0 14px; }
+    button, select { font-size: 1rem; padding: 12px 14px; border-radius: 12px; border: 1px solid #ddd; background: white; }
+    button:disabled { opacity: 0.5; }
+    .panel { border: 1px solid #ddd; border-radius: 14px; padding: 14px; margin: 12px 0; }
+    .big { font-size: 3.1rem; font-weight: 700; letter-spacing: 0.02em; }
+    .mid { font-size: 1.2rem; opacity: 0.85; }
+    .meterwrap { margin-top: 10px; }
+    .meter {
+      position: relative;
+      height: 18px;
+      border-radius: 999px;
+      border: 1px solid #ddd;
+      overflow: hidden;
+    }
+    .tick0 {
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: #000;
+      opacity: 0.25;
+    }
+    .needle {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 3px;
+      background: #000;
+      left: 50%;
+      transform: translateX(-50%);
+    }
+    .labels { display: flex; justify-content: space-between; font-size: 0.9rem; opacity: 0.7; margin-top: 6px; }
+    .row { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    code { background: #f5f5f5; padding: 2px 6px; border-radius: 6px; }
+  </style>
+</head>
+<body>
+  <h1>Guitar Tuner (Mic) + Optional Reference Tone</h1>
+  <p class="note">
+    Tap <b>Start Tuner</b> to allow microphone access. On phones, this works best from <code>https://</code> or <code>localhost</code>.
+  </p>
+
+  <div class="btnrow">
+    <button id="startBtn">Start Tuner</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+  <div class="panel">
+    <div class="row">
+      <div>
+        <div class="mid">Detected Note</div>
+        <div class="big" id="note">—</div>
+      </div>
+      <div>
+        <div class="mid">Cents</div>
+        <div class="big" id="cents">—</div>
+      </div>
+    </div>
+
+    <div class="meterwrap">
+      <div class="meter" aria-label="tuning meter">
+        <div class="tick0"></div>
+        <div class="needle" id="needle"></div>
+      </div>
+      <div class="labels">
+        <span>-50</span><span>0</span><span>+50</span>
+      </div>
+    </div>
+
+    <div style="margin-top:10px" class="row">
+      <div class="mid">Frequency: <span id="freq">—</span> Hz</div>
+      <div class="mid">Confidence: <span id="conf">—</span></div>
+      <div class="mid">Input: <span id="rms">—</span></div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="mid" style="margin-bottom:10px"><b>Reference Tone</b> (optional)</div>
+    <div class="btnrow">
+      <select id="refNote">
+        <option value="E2">E2 (82.41)</option>
+        <option value="A2" selected>A2 (110.00)</option>
+        <option value="D3">D3 (146.83)</option>
+        <option value="G3">G3 (196.00)</option>
+        <option value="B3">B3 (246.94)</option>
+        <option value="E4">E4 (329.63)</option>
+        <option value="A4">A4 (440.00)</option>
+      </select>
+      <button id="toneBtn" disabled>Play Tone</button>
+      <button id="toneStopBtn" disabled>Stop Tone</button>
+    </div>
+    <div class="note">Tip: keep the reference tone low volume so it doesn’t confuse the mic pitch detection.</div>
+  </div>
+
+<script>
+  // ---------- Utilities ----------
+  const $ = (id) => document.getElementById(id);
+
+  const NOTE_NAMES = ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+
+  function freqToMidi(freq) {
+    return 69 + 12 * Math.log2(freq / 440);
+  }
+
+  function midiToNoteName(midi) {
+    const m = Math.round(midi);
+    const name = NOTE_NAMES[((m % 12) + 12) % 12];
+    const octave = Math.floor(m / 12) - 1; // MIDI octave convention
+    return `${name}${octave}`;
+  }
+
+  function midiToFreq(midi) {
+    return 440 * Math.pow(2, (midi - 69) / 12);
+  }
+
+  function centsOff(freq, midiNearest) {
+    const ref = midiToFreq(midiNearest);
+    return 1200 * Math.log2(freq / ref);
+  }
+
+  function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
+
+  // Map note labels to frequencies for reference tone
+  const REF_FREQ = {
+    "E2": 82.4069,
+    "A2": 110.0,
+    "D3": 146.832,
+    "G3": 196.0,
+    "B3": 246.942,
+    "E4": 329.628,
+    "A4": 440.0
+  };
+
+  // ---------- Audio state ----------
+  let ctx = null;
+  let stream = null;
+  let source = null;
+  let analyser = null;
+
+  // Reference tone nodes
+  let refOsc = null;
+  let refGain = null;
+
+  // Analysis buffer
+  let buf = null;
+  let rafId = null;
+
+  // Simple smoothing: keep last N cents values and take median
+  const centsHistory = [];
+  const HISTORY_N = 7;
+
+  // ---------- Pitch detection (autocorrelation) ----------
+  // Returns {freqHz, confidence} or null if unreliable.
+  function autoCorrelate(float32Buf, sampleRate) {
+    // 1) Compute RMS to gate silence
+    let rms = 0;
+    for (let i = 0; i < float32Buf.length; i++) {
+      const v = float32Buf[i];
+      rms += v * v;
+    }
+    rms = Math.sqrt(rms / float32Buf.length);
+$("rms").textContent = rms.toFixed(3);
+
+// Lower the gate so quiet sources (like an amp across the room) still register
+if (rms < 0.003) return null;
+
+    // 2) Autocorrelation
+    const SIZE = float32Buf.length;
+    const MAX_LAG = Math.floor(sampleRate / 50);   // ~50 Hz low limit
+    const MIN_LAG = Math.floor(sampleRate / 1000); // ~1000 Hz high limit
+
+    let bestLag = -1;
+    let bestCorr = 0;
+
+    // Normalize by comparing overlap length; keep it simple for v1
+    for (let lag = MIN_LAG; lag <= MAX_LAG; lag++) {
+      let corr = 0;
+      for (let i = 0; i < SIZE - lag; i++) {
+        corr += float32Buf[i] * float32Buf[i + lag];
+      }
+      // crude normalization
+      corr = corr / (SIZE - lag);
+
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestLag = lag;
+      }
+    }
+
+    // Confidence heuristic: corr must be "strong enough"
+    // (Not a perfect measure; good enough for guitar tuning)
+    if (bestLag === -1 || bestCorr < 0.02) return null;
+
+    const freqHz = sampleRate / bestLag;
+
+    // Another sanity filter: guitar-ish range (E2..E6 approx)
+    if (freqHz < 70 || freqHz > 1400) return null;
+
+    return { freqHz, confidence: clamp(bestCorr * 10, 0, 1) };
+  }
+
+  function median(arr) {
+    const a = [...arr].sort((x,y)=>x-y);
+    const mid = Math.floor(a.length / 2);
+    return a.length % 2 ? a[mid] : (a[mid-1] + a[mid]) / 2;
+  }
+
+  // ---------- UI updates ----------
+  function setNeedle(cents) {
+    // cents in [-50, +50] mapped to 0..100% width
+    const c = clamp(cents, -50, 50);
+    const pct = (c + 50) / 100 * 100;
+    $("needle").style.left = pct + "%";
+  }
+
+  function setDisplay({freqHz, confidence}) {
+    const midi = freqToMidi(freqHz);
+    const midiNearest = Math.round(midi);
+    const noteName = midiToNoteName(midiNearest);
+    const cents = centsOff(freqHz, midiNearest);
+
+    // smoothing
+    centsHistory.push(cents);
+    while (centsHistory.length > HISTORY_N) centsHistory.shift();
+    const centsSmoothed = median(centsHistory);
+
+    $("note").textContent = noteName;
+    $("cents").textContent = (centsSmoothed >= 0 ? "+" : "") + centsSmoothed.toFixed(1);
+    $("freq").textContent = freqHz.toFixed(2);
+    $("conf").textContent = confidence.toFixed(2);
+    setNeedle(centsSmoothed);
+  }
+
+  function setNoSignal() {
+    $("note").textContent = "—";
+    $("cents").textContent = "—";
+    $("freq").textContent = "—";
+    $("conf").textContent = "—";
+    $("needle").style.left = "50%";
+    centsHistory.length = 0;
+  }
+
+  // ---------- Main loop ----------
+  function tick() {
+    if (!ctx || !analyser) return;
+
+    analyser.getFloatTimeDomainData(buf);
+    const result = autoCorrelate(buf, ctx.sampleRate);
+
+    if (result) setDisplay(result);
+    else setNoSignal();
+
+    rafId = requestAnimationFrame(tick);
+  }
+
+  // ---------- Start / Stop ----------
+  async function startTuner() {
+    if (ctx) return;
+
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+
+    // Request mic
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false
+      }
+    });
+
+    source = ctx.createMediaStreamSource(stream);
+
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048; // time-domain buffer size
+    buf = new Float32Array(analyser.fftSize);
+
+    // Route mic -> analyser (no need to play to speakers)
+    source.connect(analyser);
+
+    $("startBtn").disabled = true;
+    $("stopBtn").disabled = false;
+    $("toneBtn").disabled = false;
+    $("toneStopBtn").disabled = false;
+
+    tick();
+  }
+
+  function stopTuner() {
+    if (rafId) cancelAnimationFrame(rafId);
+    rafId = null;
+
+    stopTone();
+
+    if (source) source.disconnect();
+    source = null;
+
+    if (stream) {
+      stream.getTracks().forEach(t => t.stop());
+      stream = null;
+    }
+
+    if (ctx) ctx.close();
+    ctx = null;
+
+    analyser = null;
+    buf = null;
+
+    $("startBtn").disabled = false;
+    $("stopBtn").disabled = true;
+    $("toneBtn").disabled = true;
+    $("toneStopBtn").disabled = true;
+
+    setNoSignal();
+  }
+
+  // ---------- Reference Tone ----------
+  function playTone() {
+    if (!ctx) return;
+
+    stopTone(); // ensure only one ref tone
+
+    refOsc = ctx.createOscillator();
+    refOsc.type = "sine";
+    refOsc.frequency.value = REF_FREQ[$("refNote").value] || 110.0;
+
+    refGain = ctx.createGain();
+    refGain.gain.value = 0.0;
+
+    // Keep it quiet so it doesn't dominate the mic
+    // (You can raise this later if you want.)
+    const now = ctx.currentTime;
+    refGain.gain.setValueAtTime(0.0, now);
+    refGain.gain.linearRampToValueAtTime(0.08, now + 0.02);
+
+    refOsc.connect(refGain);
+    refGain.connect(ctx.destination);
+
+    refOsc.start();
+    $("toneBtn").textContent = "Tone Playing…";
+  }
+
+  function stopTone() {
+    if (refOsc) {
+      try {
+        const now = ctx?.currentTime ?? 0;
+        if (refGain && ctx) {
+          refGain.gain.cancelScheduledValues(now);
+          refGain.gain.setTargetAtTime(0.0, now, 0.01);
+        }
+        refOsc.stop((ctx?.currentTime ?? 0) + 0.05);
+      } catch {}
+    }
+    refOsc = null;
+    refGain = null;
+    $("toneBtn").textContent = "Play Tone";
+  }
+
+  // ---------- UI wiring ----------
+  $("startBtn").addEventListener("click", () => {
+    // iOS/browser policies: must be started from a user gesture
+    startTuner().catch(err => {
+      console.error(err);
+      alert("Could not start tuner. Make sure you allowed microphone access and are using HTTPS/localhost on mobile.");
+      stopTuner();
+    });
+  });
+
+  $("stopBtn").addEventListener("click", stopTuner);
+
+  $("toneBtn").addEventListener("click", () => {
+    if (!ctx) return;
+    playTone();
+  });
+
+  $("toneStopBtn").addEventListener("click", () => {
+    if (!ctx) return;
+    stopTone();
+  });
+
+  $("refNote").addEventListener("change", () => {
+    // If tone is playing, retune it immediately
+    if (refOsc) {
+      refOsc.frequency.setTargetAtTime(REF_FREQ[$("refNote").value] || 110.0, ctx.currentTime, 0.01);
+    }
+  });
+</script>
+</body>
+</html>
